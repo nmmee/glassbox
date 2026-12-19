@@ -274,3 +274,106 @@ go run ./cmd/generate-dashboard --input manifest.json --format text
 
 Historical reports are deterministic and privacy-safe, making them safe to
 commit to the repository for long-term trend tracking.
+
+---
+
+## Required status checks for pull requests
+
+While `generate-dashboard` aggregates post-run artifacts for trend tracking and
+quarterly reviews, pull requests targeting `main` and `develop` are gated in
+real time by GitHub Actions workflows under `.github/workflows/`. Reviewers and
+maintainers should distinguish **always-run PR checks** (safe to require in
+GitHub branch protection) from **path-scoped PR checks** (triggered only when
+specific files change) and **non-PR checks** (push, scheduled, or release-only).
+
+### Always-run PR checks (branch-protection gates)
+
+These workflows trigger on every `pull_request` to `main` and `develop` with no
+`paths:` filter, so GitHub Actions always reports a status check for every PR:
+
+| Status check name (GitHub UI) | Workflow & job ID | What it enforces and why it blocks merge | Local replication |
+|---|---|---|---|
+| `CI gate (all tests passed)` | `.github/workflows/ci-test.yml` (`ci-gate`) | Aggregates `go-unit` (`ubuntu-latest`, `macos-latest`, `windows-latest`), `go-integration`, `ts-test`, `go-regression`, and `bindings-byte-stable`; prevents unit, integration, TypeScript, regression, or binding-determinism regressions | `bash scripts/test-ci-locally.sh` and `npm test` |
+| `Fuzz gate (all targets passed)` | `.github/workflows/fuzz.yml` (`fuzz-gate`) | Aggregates all 11 Go fuzz targets (`fuzz-xdr`, `fuzz-decoder`, `fuzz-trace`, `fuzz-session`, `fuzz-wasm`, `fuzz-certificate`, `fuzz-demangle`, `fuzz-deeplink`, `fuzz-ipc`, `fuzz-manifest`, `fuzz-dwarf`; 30 s PR budget); catches panics and parser crashes on untrusted inputs | `go test -fuzz=<Target> -fuzztime=30s <pkg>` |
+| `Changelog fragment required?` | `.github/workflows/changelog-fragment-check.yml` (`fragment-check`) | Validates all pending `.toml` files in `changelog/fragments/` and requires a fragment whenever a user-visible surface changes unless waived via the `no-fragment` label or `.changelog-override` | `make changelog-check` |
+| `check-sizes` | `.github/workflows/size-check.yml` (`check-sizes`) | Builds the Go CLI (`make build`) and Rust simulator (`make rust-build`) and checks binary byte sizes against `size_thresholds.conf`; blocks unplanned binary size regressions | `make build && make rust-build && make size-check` |
+
+> **Why path-scoped workflows are listed separately:** In GitHub Actions, a
+> workflow skipped because its `on.pull_request.paths` filter did not match the
+> PR diff reports **no** check run. Marking a path-filtered workflow job as a
+> required status check in branch protection causes unrelated PRs to hang
+> indefinitely in `Expected — Waiting for status to be reported`. Always-run
+> workflows above do not have this deadlock.
+
+### Path-scoped PR checks (required when triggered)
+
+These workflows run on `pull_request` only when the diff touches their guarded
+paths. When any of these checks appear on a PR, reviewers must confirm they pass
+before merging:
+
+| Status check name (GitHub UI) | Workflow & job ID | Guarded paths | Why it matters |
+|---|---|---|---|
+| `Doc lint (links + determinism)` and `Doc flag smoke check` | `doc-validation.yml` (`doc-lint`, `doc-flag-check`) | `docs/**`, `cmd/glassbox/**`, `internal/cmd/**`, `.api-snapshots/**`, `scripts/validate-docs.sh`, `.github/workflows/doc-validation.yml` | Blocks broken internal doc links, non-deterministic doc snapshots, and stale CLI flags in doc examples (see [Documentation Validation](./docs-validation.md)) |
+| `Validate observability documentation` | `obs-doc-validation.yml` (`validate`) | `docs/observability-manifest.json`, `docs/observability-troubleshooting.md`, `docs/progress-events.md`, `internal/progress/**`, `internal/metrics/**`, `internal/obsvalidate/**` | Ensures Prometheus metrics and progress event docs stay in sync with `internal/obsvalidate` |
+| `License policy gate` | `license-scan.yml` (`license-gate`) | `go.mod`, `go.sum`, `simulator/Cargo.toml`, `simulator/Cargo.lock`, `package.json`, `package-lock.json`, `license-policy.json`, `.cargo/deny.toml`, `.github/workflows/license-scan.yml` | Blocks disallowed or ambiguous licenses and `HIGH`/`CRITICAL` Rust advisories (see [License Policy](./license-policy.md)) |
+| `Mutation gate (aggregate + all subsystems)` | `mutation-test.yml` (`mutation-gate`) | `internal/cmd/**`, `internal/session/**`, `internal/trace/**`, `internal/simulator/**`, `internal/signer/**`, `internal/secutil/**`, `internal/replay/**`, `internal/deterministic/**`, `internal/manifest/**`, `Makefile`, `.github/workflows/mutation-test.yml` | Enforces the global (70 %) and per-subsystem Gremlins mutation score thresholds |
+| `Platform gate (all platforms passed)` | `platform-matrix.yml` (`platform-gate`) | `internal/pathutil/**`, `internal/terminal/**`, `internal/trace/terminal*.go`, `internal/trace/path_safety*.go`, `.github/workflows/platform-matrix.yml` | Verifies path handling, permissions, and TTY/ANSI parity across Linux, macOS, and Windows |
+| `Compatibility gate` | `dep-compat.yml` (`compat-gate`) | `internal/depcompat/**`, `internal/signer/**`, `internal/ipc/**`, `internal/manifest/**`, `.github/workflows/dep-compat.yml` | Catches serialization, signing, and dependency-contract drift against golden baselines |
+| `Budget threshold validation` | `perf-regression.yml` (`threshold-validation`) | `internal/perfmetrics/**`, `internal/rpc/**`, `internal/trace/**`, `internal/sourcemap/**`, `internal/session/**`, `internal/replay/**` | Verifies performance regression thresholds against `internal/perfmetrics/performance_budgets.json` |
+
+### Conditional, push-only, and scheduled checks (non-blocking on standard PRs)
+
+- **`Horizon bit-exact verify`** (`ci-test.yml`: `horizon-verify`) — runs on
+  non-PR `push` events or when a PR carries the `integration` label, hitting the
+  Stellar Testnet Horizon REST API (`https://horizon-testnet.stellar.org`). It
+  is intentionally excluded from `ci-gate` on unlabeled PRs so external testnet
+  outages do not block routine reviews.
+- **`Benchmark suite (baseline comparison)`** (`perf-regression.yml`:
+  `benchmark-suite`) — runs only when `github.event_name == 'push'` to reduce PR
+  noise; uploads `bench-results-<sha>` for 30 days.
+- **`Run validation on <os>`** (`validation-suite.yml`: `validate`) — quarterly
+  `schedule` and manual `workflow_dispatch` only; feeds the quarterly review
+  dashboard above.
+- **`Release`** (`release.yml`) — `v*.*.*` tag pushes and manual
+  `workflow_dispatch` only.
+
+### Checking PR status checks from the terminal
+
+**Example 1 — Inspect live checks on a pull request** (assumes `gh` CLI
+authenticated with `repo` / `checks:read` scope and network access; replace
+`<PR_NUMBER>` with the pull request number):
+
+```bash
+gh pr checks <PR_NUMBER> --repo chazepay/glassbox
+```
+
+Reviewers should verify that all always-run gates (`CI gate (all tests passed)`,
+`Fuzz gate (all targets passed)`, `Changelog fragment required?`, `check-sizes`)
+and every triggered path-scoped gate report `pass` before approving merge.
+
+**Example 2 — Audit PR-triggered workflows and path filters locally** (assumes
+Linux or macOS with `python3` from the repository root; offline, no credentials
+or compiled binaries required):
+
+```bash
+python3 -c '
+import glob, re
+for path in sorted(glob.glob(".github/workflows/*.yml")):
+    text = open(path).read()
+    if not re.search(r"^\s+pull_request:", text, re.M):
+        continue
+    has_paths = bool(re.search(r"pull_request:\n(?:\s+#.*\n|\s+types:.*\n|\s+branches:.*\n)*\s+paths:", text))
+    gates = re.findall(r"^  ([a-z0-9_-]+-gate|fragment-check|check-sizes|doc-lint|doc-flag-check|validate|threshold-validation):\s*$", text, re.M)
+    scope = "path-scoped" if has_paths else "always-run "
+    joined = ", ".join(gates)
+    print(f"{scope} | {path:<47} | jobs: {joined}")
+'
+```
+
+### Related documentation
+
+- [Local CI Replication](./local-ci-replication.md) — replicating every CI workflow family locally
+- [CI Artifacts Guide](./ci-artifacts.md) — failure artifact retention, redaction, retrieval, and CI environment variables
+- [Changelog Fragments](./changelog-fragments.md) — fragment rules and `no-fragment` waiver policy
+- [Documentation Validation](./docs-validation.md) — `doc-lint` and `doc-flag-check` checks
+- [License Policy](./license-policy.md) — resolving `license-gate` failures

@@ -98,6 +98,62 @@ indefinitely risks retaining sensitive debugging information past its useful
 lifetime. If you need longer retention for a specific investigation, download
 the artifact locally immediately.
 
+### Retention expectations across all workflows
+
+GitHub Actions defaults to **90 days** whenever `retention-days` is omitted
+(configurable between 1–90 days on public repositories and 1–400 days on
+private/internal repositories, capped by the repository or organization
+maximum). Every active workflow under `.github/workflows/` declares
+`retention-days` explicitly so diagnostic bundles never fall back to the 90-day
+default:
+
+| Retention tier | Workflows & artifact patterns | Upload condition | Rationale |
+|---|---|---|---|
+| **1 day** (intra-workflow handoff) | `dep-compat.yml` (`glassbox-bin-<run-id>`); `release.yml` (`go-<artifact>`, `ts-dist`, `hash-output-<os>`) | Job succeeds | Ephemeral build binaries and cross-OS hash files consumed only by downstream jobs in the same run |
+| **3 days** (build diff) | `release.yml` (`reproducibility-diff-<run-id>`) | `failure()` only | Dual-build binary outputs (`dist/build1/`, `dist/build2/`) for immediate reproducibility triage |
+| **7 days** (failure diagnostics & crash inputs) | `ci-test.yml` (`failure-unit-<os>-<run-id>`, `failure-integration-<run-id>`, `failure-ts-<run-id>`, `failure-regression-<run-id>`); `platform-matrix.yml` (`platform-test-failure-<os>-<run-id>`); `fuzz.yml` (`fuzz-<target>-crash-<run-id>` for all 11 fuzz targets) | Failure or crash only (`outcome == 'failure'` / `crash_found == 'true'`) | Short-lived debug logs, traces, and crash corpora; bounded via `ARTIFACT_RETENTION_DAYS: "7"` so unredacted residual data expires quickly |
+| **30 days** (trend, compliance & release reports) | `mutation-test.yml` (`mutation-report-<run-id>`, `mutation-report-<subsystem>-<run-id>`); `license-scan.yml` (`go-license-report-<run-id>`, `rust-license-report-<run-id>`, `node-license-report-<run-id>`); `dep-compat.yml` (`compat-report-<dep_group>-<run-id>`, `compat-report-all-<run-id>`); `perf-regression.yml` (`bench-results-<sha>`); `validation-suite.yml` (`validation-<os>-<run-id>`); `release.yml` (`release-<version>`, `sbom-<version>`, `release-with-sbom-<version>`, `sbom-diff-<version>`, `vuln-scan-<version>`, `signed-manifest-<version>`, `release-with-manifest-<version>`) | Scheduled, release, or `always()` report jobs (`bench-results-*` runs on `push` only) | Structured reports needed across release cycles, weekly/quarterly reviews, and supply-chain audits |
+
+**Policy expectations when adding or changing workflow uploads:**
+
+1. **Always set `retention-days` explicitly** on every `actions/upload-artifact@v4` step; do not rely on the 90-day repository default.
+2. **Keep failure-only diagnostics at 7 days or fewer** (3 days for binary reproducibility diffs) and gate uploads on failure/crash so passing runs stay lean.
+3. **Keep intra-workflow handoff artifacts at 1 day** when no post-run human inspection is required.
+4. **Reserve 30 days for structured reports and release bundles**; longer retention (such as the optional 90-day `validation-dashboard-<run-id>` example in [CI Validation Dashboard](./ci-dashboard.md#github-actions-integration)) is only acceptable for privacy-safe, aggregated summaries that exclude raw logs and traces.
+5. **Download locally instead of raising global retention** when an active incident needs longer-lived diagnostic evidence.
+
+#### Verifying artifact retention settings
+
+**Example 1 — Audit `retention-days` across all workflows locally** (assumes
+Linux or macOS with `python3` from the repository root; offline, no credentials
+or compiled binaries required):
+
+```bash
+python3 -c '
+import glob, re
+for path in sorted(glob.glob(".github/workflows/*.yml")):
+    lines = open(path).read().splitlines()
+    for i, line in enumerate(lines):
+        if "actions/upload-artifact@" in line:
+            block = lines[i:i+10]
+            name = next((b.split("name:",1)[1].strip() for b in block if re.match(r"\s+name:", b)), "(unnamed)")
+            ret  = next((b.split("retention-days:",1)[1].strip() for b in block if "retention-days:" in b), "MISSING (defaults to 90)")
+            print(f"{path}:{i+1}  retention={ret:<32}  artifact={name}")
+'
+```
+
+Expected result: every `upload-artifact` entry prints an explicit numeric value
+(`1`, `3`, `30`) or `${{ env.ARTIFACT_RETENTION_DAYS }}` (never `MISSING`).
+
+**Example 2 — Inspect actual artifact expiry on a GitHub Actions run** (assumes
+`gh` CLI authenticated with `actions:read`, `jq`, network access, and a numeric
+`RUN_ID`):
+
+```bash
+gh api "repos/chazepay/glassbox/actions/runs/RUN_ID/artifacts" \
+  --jq '.artifacts[] | [.name, .size_in_bytes, .expired, .expires_at] | @tsv'
+```
+
 ---
 
 ## Secret redaction
@@ -298,6 +354,71 @@ When the mutation score falls below the agreed threshold (70 %), the
 
 Changes to these settings should be reviewed and approved by a maintainer
 because they affect the reliability signal visible to all contributors.
+
+---
+
+## CI-only environment variable and secret inventory
+
+Runtime CLI variables (`GLASSBOX_*`) are documented in
+[Environment Variables](./environment-variables.md). The tables below inventory
+every secret, repository variable, and CI-only environment variable consumed by
+`.github/workflows/*.yml` so maintainers can audit workflow inputs and rotation
+impact in one place.
+
+### Repository secrets and tokens
+
+| Secret / token | Workflows consuming it | Mapped env var / scope | Behaviour when absent |
+|---|---|---|---|
+| `secrets.MANIFEST_SIGNING_KEY` | `.github/workflows/release.yml` (`sign-manifest` job only) | `GLASSBOX_MANIFEST_SIGNING_KEY` (PKCS#8 PEM Ed25519 private key for `scripts/sign-manifest.sh`) | Emits a `::warning::` and skips manifest signing cleanly; verifiers never need this secret because the public key is embedded in `manifest.json` |
+| `GITHUB_TOKEN` (automatic) | 12 of 13 active workflows declare explicit `permissions:` blocks (`size-check.yml` omits `permissions:` and inherits the repository default) | `contents: read` by default; `release.yml` uses `contents: write` (GitHub Release publish), `changelog-fragment-check.yml` adds `pull-requests: read`, `mutation-test.yml` adds `checks: write` | Provisioned automatically by GitHub Actions (and restricted to read-only on fork PRs); no personal access token (PAT) is required |
+| Repository variables (`vars.*`) | None | — | No workflow currently reads `vars.*` |
+
+> **Fork PR safety:** All pull-request validation workflows (`ci-test.yml`,
+> `fuzz.yml`, `changelog-fragment-check.yml`, `size-check.yml`,
+> `doc-validation.yml`, `obs-doc-validation.yml`, `license-scan.yml`,
+> `mutation-test.yml`, `platform-matrix.yml`, `dep-compat.yml`,
+> `perf-regression.yml`) and `validation-suite.yml` consume **zero** repository
+> secrets.
+
+### CI workflow environment variables
+
+| Variable | Workflows | Value / default in CI | Purpose |
+|---|---|---|---|
+| `ARTIFACT_MAX_MB` | `ci-test.yml`, `validation-suite.yml` | `"50"` | Maximum staging directory size (MB) enforced by `scripts/redact-logs.sh` before upload |
+| `ARTIFACT_RETENTION_DAYS` | `ci-test.yml`, `fuzz.yml`, `platform-matrix.yml`, `dep-compat.yml` | `"7"` (failure/crash workflows); `"30"` (`dep-compat.yml`) | Explicit `retention-days` passed to `actions/upload-artifact@v4` |
+| `GLASSBOX_TELEMETRY` | `ci-test.yml`, `dep-compat.yml`, `fuzz.yml`, `obs-doc-validation.yml`, `perf-regression.yml`, `platform-matrix.yml` | `"false"` | Disables telemetry emission during CI runs |
+| `GLASSBOX_BINARY` | `ci-test.yml` (`go-integration`), `validation-suite.yml` | `${{ github.workspace }}/bin/glassbox` | Compiled CLI binary path for integration and validation-suite tests |
+| `GLASSBOX_BIN` | `dep-compat.yml` (`compat-matrix`) | `${{ github.workspace }}/bin/glassbox` | Compiled CLI binary path for `scripts/dep-compat-capture.sh` |
+| `GLASSBOX_SIM_PATH` | `ci-test.yml` (workflow env), `dep-compat.yml` (`compat-matrix`) | `""` in `ci-test.yml` (blocks accidental `PATH` pickup); `${{ github.workspace }}/simulator/target/release/glassbox-sim` in `dep-compat.yml` | Controls simulator binary discovery |
+| `GLASSBOX_TEST_HORIZON_URL` | `ci-test.yml` (`horizon-verify`) | `https://horizon-testnet.stellar.org` | Stellar Testnet Horizon REST endpoint; used only on non-PR pushes or PRs carrying the `integration` label |
+| `JEST_JUNIT_OUTPUT_DIR`, `JEST_JUNIT_OUTPUT_NAME` | `ci-test.yml` (`ts-test`) | `ci-artifacts/ts`, `junit.xml` | JUnit XML destination for Jest TypeScript test runs |
+| `FUZZ_TIME_PR`, `FUZZ_TIME_PUSH`, `FUZZ_TIME_SCHEDULE`, `FUZZ_MEMORY_LIMIT`, `FUZZ_JOB_TIMEOUT` | `fuzz.yml` | `30`, `60`, `300` (seconds), `512` (MB), `600` (seconds) | Per-trigger fuzzing duration, memory limit, and Go test timeout |
+| `MUTATION_REPORT_DIR`, `MUTATION_THRESHOLD`, `GREMLINS_VERSION` | `mutation-test.yml` | `mutation-report`, `${{ github.event.inputs.threshold \|\| '70' }}`, `"v0.5.1"` | Gremlins output directory, minimum mutation score, and pinned tool version |
+| `REPORT_DIR` | `license-scan.yml` | `license-reports` | Output directory for Go/Rust/Node license and advisory scan artifacts |
+| `GOLDEN_DIR`, `DEP_COMPAT_OUTPUT`, `CGO_ENABLED` | `dep-compat.yml` | `internal/depcompat/testdata/golden`, `${{ github.workspace }}/compat-work/${{ matrix.dep_group }}`, `"0"` | Dependency-compatibility golden directory, per-group capture output, and static Go build flag |
+| `CHANGELOG_SKIP`, `FRAG_DIR` | `changelog-fragment-check.yml` | `${{ steps.label_check.outputs.skip }}` (`1` if `no-fragment` label present), `changelog/fragments` | Controls fragment requirement waiver and fragment directory for `scripts/check-fragment-required.sh` |
+| `SOURCE_DATE_EPOCH` | `doc-validation.yml`, `release.yml` | `${{ github.run_id }}` (`doc-validation.yml`); `git log -1 --format=%ct` (`release.yml`) | Pins timestamps for deterministic doc snapshots and reproducible release builds/archives |
+| `GOOS`, `GOARCH`, `CGO_ENABLED`, `GOFLAGS`, `GOPATH`, `GOCACHE` | `release.yml` | Cross-compile matrix targets, `"0"`, `"-mod=readonly"`, isolated `/tmp/gopath-build{1,2}` & `/tmp/gocache-build{1,2}` | Cross-platform Go release builds, read-only module graph, and clean-cache reproducibility verification |
+| `VERSION`, `COMMIT_SHA`, `SBOM_TOOL`, `GO_MODULES_JSON`, `CARGO_LOCK`, `PACKAGE_LOCK`, `DIST_DIR` | `release.yml` (`generate-sbom`) | Derived from tag/input and `/tmp/go-modules.json`, `simulator/Cargo.lock`, `package-lock.json`, `dist/release` | Inputs passed to `scripts/generate-sbom.sh` / `cmd/generate-sbom` |
+| `BUILD_DATE`, `SIGNER_IDENTITY`, `BUILD_SOURCE_REPOSITORY`, `BUILD_SOURCE_REF`, `BUILD_GO_VERSION`, `BUILD_RUNNER_OS`, `BUILD_WORKFLOW`, `BUILD_RUN_ID` | `release.yml` (`sign-manifest`) | Populated from GitHub context (`ci-pipeline`, `github.*`, `runner.os`, `go version`) | Build provenance metadata embedded in signed `manifest.json` (see [Release Provenance](./release-provenance.md)) |
+
+#### Auditing secrets and workflow variables locally
+
+Assumptions: Linux or macOS shell with `grep` from the repository root; offline,
+no credentials or local binaries required.
+
+```bash
+# List every secrets.* and vars.* reference across active workflows
+grep -rn -E 'secrets\.|vars\.' .github/workflows/*.yml
+
+# List workflow-level and step-level env declarations across active workflows
+grep -rn -E '^[[:space:]]*(env:|ARTIFACT_|GLASSBOX_|FUZZ_|MUTATION_|GREMLINS_|REPORT_DIR|GOLDEN_DIR|DEP_COMPAT_|CHANGELOG_SKIP|FRAG_DIR|JEST_JUNIT_|SOURCE_DATE_EPOCH)' .github/workflows/*.yml
+```
+
+See also [Environment Variables](./environment-variables.md) for user-facing
+runtime variables, [Local CI Replication](./local-ci-replication.md) for
+reproducing workflows locally, and [CI Validation Dashboard](./ci-dashboard.md)
+for pull-request status checks.
 
 
 ---
